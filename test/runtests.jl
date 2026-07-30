@@ -2,6 +2,7 @@ using PkgEval
 using Test
 using Git
 using Pkg
+import Downloads, HTTP
 
 julia = get(ENV, "JULIA", "")
 if isempty(julia)
@@ -67,6 +68,48 @@ end
 
     @test PkgEval.latest_installable_version(
         Dict(version_entry("1.0.0", true), version_entry("2.0.0", true))) === nothing
+end
+
+@testset "Buildkite" begin
+    # like Buildkite, require the token and redirect to storage on another host,
+    # which (like S3 with a presigned URL) rejects requests carrying credentials
+    contents = "artifact contents"
+    server = HTTP.serve!("127.0.0.1", 8080; listenany=true) do request
+        if request.target == "/storage"
+            if isempty(HTTP.header(request, "Authorization", ""))
+                HTTP.Response(200, contents)
+            else
+                HTTP.Response(400, "only one auth mechanism allowed")
+            end
+        elseif HTTP.header(request, "Authorization", "") == "Bearer valid-token"
+            HTTP.Response(302, ["Location" => "http://localhost:$(HTTP.port(server))/storage"])
+        else
+            HTTP.Response(401, "unauthorized")
+        end
+    end
+
+    # downloads are cached by hash in a directory other test runs may share
+    hashes = [bytes2hex(rand(UInt8, 20)) for _ in 1:2]
+    cached(hash) = joinpath(PkgEval.download_dir, hash)
+    try
+        artifact(hash) = PkgEval.BuildkiteArtifact(Dict(
+            "download_url" => "http://127.0.0.1:$(HTTP.port(server))/artifact",
+            "filename" => "julia.tar.gz", "sha1sum" => hash))
+
+        withenv("BUILDKITE_TOKEN" => "valid-token") do
+            @test read(PkgEval.download(artifact(hashes[1])), String) == contents
+        end
+
+        err = withenv("BUILDKITE_TOKEN" => "invalid-token") do
+            @test_throws Downloads.RequestError PkgEval.download(artifact(hashes[2]))
+        end
+        @test err.value.response.status == 401
+        # a failed download must not leave a file that is later taken for the artifact
+        @test !ispath(cached(hashes[2]))
+    finally
+        close(server)
+        foreach(hash -> rm(cached(hash); force=true), hashes)
+    end
 end
 
 @testset "Configuration" begin
