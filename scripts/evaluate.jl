@@ -152,17 +152,19 @@ try
     end
 
     println("\nInstallation completed after $(elapsed(t0))")
-    write("/output/installed", repr(true))
+    write_output("installed", true)
 catch
     println("\nInstallation failed after $(elapsed(t0))\n")
-    write("/output/installed", repr(false))
+    write_output("installed", false)
     rethrow()
 finally
     # even if a package fails to install, it may have been resolved
     # (e.g., when the build phase errors)
     for package_info in values(Pkg.dependencies())
         if package_info.name == pkg.name
-            write("/output/version", repr(package_info.version))
+            # unversioned stdlibs have no version to report
+            package_info.version === nothing ||
+                write_output("version", package_info.version)
             break
         end
     end
@@ -180,7 +182,7 @@ if goal === :test
     if runtests === nothing || !isfile(runtests)
         println("\nPackage $(pkg.name) has no `test/runtests.jl` file; loading it instead of testing.")
         goal = :load
-        write("/output/goal", repr(goal))
+        write_output("goal", goal)
     end
 end
 
@@ -230,7 +232,7 @@ catch
     config.goal in (:seal, :derive) && rethrow()
 finally
     if config.goal in (:seal, :derive)
-        write("/output/duration", repr(cpu_time()-t0))
+        write_output("duration", cpu_time()-t0)
     end
 end
 end
@@ -257,9 +259,9 @@ catch
     println("\nLoading failed after $(elapsed(t0))\n")
     rethrow()
 finally
-    write("/output/duration", repr(cpu_time()-t0))
-    write("/output/input_output", repr(io_bytes()-io0))
-    write("/output/peak_rss", repr(peak_rss()))
+    write_output("duration", cpu_time()-t0)
+    write_output("input_output", io_bytes()-io0)
+    write_output("peak_rss", peak_rss())
 end
 end
 
@@ -281,8 +283,8 @@ catch
     println("\nTesting failed after $(elapsed(t0))\n")
     rethrow()
 finally
-    write("/output/duration", repr(cpu_time()-t0))
-    write("/output/input_output", repr(io_bytes()-io0))
-    write("/output/peak_rss", repr(peak_rss()))
+    write_output("duration", cpu_time()-t0)
+    write_output("input_output", io_bytes()-io0)
+    write_output("peak_rss", peak_rss())
 end
 end

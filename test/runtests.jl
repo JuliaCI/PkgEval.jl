@@ -98,6 +98,75 @@ end
     end
 end
 
+@testset "structured output" begin
+    cfg = Configuration(; goal=:test)
+    pkg = Package(; name="Example")
+    read_output(dir) = PkgEval.read_output(dir, cfg, pkg)
+    defaults = (; installed=false, goal=:test, version=missing,
+                  duration=0.0, input_output=0, peak_rss=0)
+    entries = string.(keys(defaults))
+
+    mktempdir() do dir
+        # nothing was reported
+        @test isequal(read_output(dir), defaults)
+
+        # what the evaluation script reports
+        for (entry, value) in pairs((; installed=true, goal=:load, version=v"1.2.3+4",
+                                       duration=1.5, input_output=42, peak_rss=1024))
+            write(joinpath(dir, string(entry)), string(value))
+        end
+        @test read_output(dir) == (; installed=true, goal=:load, version=v"1.2.3+4",
+                                     duration=1.5, input_output=42, peak_rss=1024)
+
+        # the package under evaluation can write there too, so code is never evaluated
+        marker = joinpath(dir, "marker")
+        for entry in entries
+            write(joinpath(dir, entry), "(touch($(repr(marker))); true)")
+        end
+        output = @test_logs((:warn, r"Ignoring the installed output.*could not parse"),
+                            (:warn, r"Ignoring the goal output"),
+                            (:warn, r"Ignoring the version output"),
+                            (:warn, r"Ignoring the duration output"),
+                            (:warn, r"Ignoring the input_output output"),
+                            (:warn, r"Ignoring the peak_rss output"),
+                            read_output(dir))
+        @test isequal(output, defaults)
+        @test !ispath(marker)
+    end
+
+    # read a single entry from an otherwise empty output directory
+    read_entry(entry, contents) = mktempdir() do dir
+        write(joinpath(dir, entry), contents)
+        getfield(read_output(dir), Symbol(entry))
+    end
+
+    # nor can it claim a different outcome than the evaluation script would
+    @test (@test_logs read_entry("goal", "test")) === :test
+    @test (@test_logs (:warn, r"goal output") read_entry("goal", "skip")) === :test
+
+    # or report out-of-range numbers
+    @test (@test_logs read_entry("duration", "0.25\n")) == 0.25
+    for value in ("-1", "NaN", "Inf")
+        @test (@test_logs (:warn, r"duration output") read_entry("duration", value)) == 0.0
+    end
+
+    # only small regular files are read
+    mktempdir() do dir
+        secret = joinpath(mktempdir(), "secret")
+        write(secret, "true")
+        symlink(secret, joinpath(dir, "installed"))
+        mkdir(joinpath(dir, "goal"))
+        @test ccall(:mkfifo, Cint, (Cstring, Base.Cmode_t), joinpath(dir, "version"), 0o600) == 0
+        write(joinpath(dir, "duration"), "1" * " "^PkgEval.output_size_limit)
+        output = @test_logs((:warn, r"installed output.*symbolic link"),
+                            (:warn, r"goal output.*not a regular file"),
+                            (:warn, r"version output.*not a regular file"),
+                            (:warn, r"duration output.*larger than"),
+                            read_output(dir))
+        @test isequal(output, defaults)
+    end
+end
+
 @testset "Sandbox" begin
     # smoke test
     cfg = Configuration(xvfb=false)
@@ -231,6 +300,33 @@ end
         @test results[1, :status] == :load
         @test results[1, :reason] === missing
         @test contains(results[1, :log], "loading it instead of testing")
+    end
+end
+
+@testset "package-controlled output" begin
+    # the package under evaluation can write to the directory through which the evaluation
+    # script reports its results, but nothing it writes there may run on the host
+    marker = joinpath(mktempdir(), "marker")
+    mktempdir() do dir
+        write(joinpath(dir, "Project.toml"), """
+            name = "OutputWriter"
+            uuid = "5d4f0a3e-8c2b-4e1f-9a6d-3b7c1e2f4a5d"
+            """)
+        mkdir(joinpath(dir, "src"))
+        write(joinpath(dir, "src", "OutputWriter.jl"), "module OutputWriter end")
+        mkdir(joinpath(dir, "test"))
+        code = "(touch($(repr(marker))); :test)"
+        write(joinpath(dir, "test", "runtests.jl"), "write(\"/output/goal\", $(repr(code)))")
+        run(`$(git()) -C $dir init --quiet`)
+        run(`$(git()) -C $dir add .`)
+        run(`$(git()) -C $dir -c user.name=PkgEval -c user.email=pkgeval@localhost
+                              commit --quiet -m "Initial commit"`)
+
+        pkg = Package(; name="OutputWriter", url="/package")
+        result = PkgEval.evaluate_package(config, pkg; echo=true,
+                                          mounts=Dict("/package:ro" => dir))
+        @test result.status === :test
+        @test !ispath(marker)
     end
 end
 
