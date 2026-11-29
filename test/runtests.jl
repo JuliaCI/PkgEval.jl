@@ -341,9 +341,16 @@ if julia_version >= v"1.10.0-DEV.204" || v"1.9.0-alpha1.55" <= julia_version < v
         rm(compilecache, recursive=true, force=true)
         PkgEval.evaluate_package(config, Package(; name="Example"); echo=true)
 
-        # make sure we only generated one package image
+        # make sure we only generated one package image. since JuliaLang/julia#65190,
+        # an image without native code (like Example's) comes without a shared library
         @test isdir(compilecache)
-        @test length(filter(endswith(".so"), readdir(compilecache))) == 1
+        files = readdir(compilecache)
+        @test count(endswith(".ji"), files) == 1
+        if julia_version < v"1.15-"
+            @test count(endswith(".so"), files) == 1
+        else
+            @test count(endswith(".so"), files) <= 1
+        end
     end
 end
 end
