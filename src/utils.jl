@@ -342,7 +342,7 @@ function cp_regular(src::String, dst::String)
     return
 end
 
-# A version of `chmod()` that hides all of its errors.
+# A version of `chmod()` that hides I/O errors, and skips the symbolic links below `root`.
 function chmod_recursive(root::String, perms)
     files = String[]
     try
@@ -355,8 +355,10 @@ function chmod_recursive(root::String, perms)
     for f in files
         path = joinpath(root, f)
         try
+            # the tree may have been written by a sandbox, and `chmod` follows links
+            islink(path) && continue
             chmod(path, perms)
-            if isdir(path) && !islink(path)
+            if isdir(path)
                 chmod_recursive(path, perms)
             end
         catch e

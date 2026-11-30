@@ -197,6 +197,23 @@ end
     end
 end
 
+@testset "chmod_recursive" begin
+    mktempdir() do dir
+        target = joinpath(dir, "target")
+        write(target, "")
+        chmod(target, 0o600)
+        root = joinpath(dir, "root")
+        mkpath(joinpath(root, "sub"))
+        write(joinpath(root, "sub", "file"), "")
+        chmod(joinpath(root, "sub", "file"), 0o600)
+        symlink(target, joinpath(root, "sub", "link"))
+
+        PkgEval.chmod_recursive(root, 0o777)
+        @test filemode(joinpath(root, "sub", "file")) & 0o777 == 0o777
+        @test filemode(target) & 0o777 == 0o600
+    end
+end
+
 @testset "Sandbox" begin
     # smoke test
     cfg = Configuration(xvfb=false)
