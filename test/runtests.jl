@@ -167,6 +167,36 @@ end
     end
 end
 
+@testset "copying sandbox output" begin
+    # what a sandbox wrote is copied without its symbolic links and special files,
+    # which would otherwise be resolved or read on the host
+    mktempdir() do dir
+        secret = joinpath(dir, "secret")
+        write(secret, "secret")
+        src = joinpath(dir, "src")
+        mkpath(joinpath(src, "v1.12", "Example"))
+        write(joinpath(src, "v1.12", "Example", "image.ji"), "image")
+        symlink(secret, joinpath(src, "v1.12", "Example", "link.ji"))
+        symlink(dir, joinpath(src, "v1.12", "Linked"))
+        @test ccall(:mkfifo, Cint, (Cstring, Base.Cmode_t),
+                    joinpath(src, "v1.12", "Example", "fifo.ji"), 0o600) == 0
+
+        dst = joinpath(dir, "dst")
+        PkgEval.cp_regular(src, dst)
+        @test readdir(joinpath(dst, "v1.12")) == ["Example"]
+        @test readdir(joinpath(dst, "v1.12", "Example")) == ["image.ji"]
+        @test read(joinpath(dst, "v1.12", "Example", "image.ji"), String) == "image"
+
+        # also when the link is what was asked for
+        PkgEval.cp_regular(joinpath(src, "v1.12", "Example", "link.ji"), joinpath(dir, "link"))
+        PkgEval.cp_regular(joinpath(src, "v1.12", "Linked"), joinpath(dir, "linked"))
+        PkgEval.cp_regular(joinpath(src, "missing"), joinpath(dir, "missing"))
+        @test !ispath(joinpath(dir, "link")) && !islink(joinpath(dir, "link"))
+        @test !ispath(joinpath(dir, "linked")) && !islink(joinpath(dir, "linked"))
+        @test !ispath(joinpath(dir, "missing"))
+    end
+end
+
 @testset "Sandbox" begin
     # smoke test
     cfg = Configuration(xvfb=false)
@@ -327,6 +357,51 @@ end
                                           mounts=Dict("/package:ro" => dir))
         @test result.status === :test
         @test !ispath(marker)
+    end
+end
+
+@testset "package-controlled export" begin
+    # precompilation runs code of the package, which can leave symbolic links in what a seal
+    # job exports. the caller reads the export on the host, so they may not end up in there
+    mktempdir() do dir
+        write(joinpath(dir, "Project.toml"), """
+            name = "CacheLinker"
+            uuid = "0b9d6a51-7c3e-4f2a-8d15-6e4c2a9f3b70"
+            """)
+        mkdir(joinpath(dir, "src"))
+        write(joinpath(dir, "src", "CacheLinker.jl"), """
+            module CacheLinker
+            let version = "v\$(VERSION.major).\$(VERSION.minor)",
+                cache = joinpath(first(DEPOT_PATH), "compiled", version, "CacheLinker")
+                mkpath(cache)
+                write(joinpath(cache, "written.ji"), "written")
+                for link in (joinpath(cache, "planted.ji"), "/output/seal_keys.toml")
+                    islink(link) || symlink("/proc/self/environ", link)
+                end
+            end
+            end
+            """)
+        run(`$(git()) -C $dir init --quiet`)
+        run(`$(git()) -C $dir add .`)
+        run(`$(git()) -C $dir -c user.name=PkgEval -c user.email=pkgeval@localhost
+                              commit --quiet -m "Initial commit"`)
+
+        export_dir = mktempdir()
+        pkg = Package(; name="CacheLinker", url="/package")
+        result = PkgEval.evaluate_seal(config, pkg; export_dir, echo=true,
+                                       mounts=Dict("/package:ro" => dir))
+        @test result.status === :seal
+
+        exported = String[]
+        for (root, dirs, files) in walkdir(export_dir), entry in [dirs; files]
+            path = joinpath(root, entry)
+            @test !islink(path)
+            push!(exported, relpath(path, export_dir))
+        end
+        @test "seal_graph.toml" in exported
+        @test !("seal_keys.toml" in exported)
+        @test any(endswith("written.ji"), exported)
+        @test !any(endswith("planted.ji"), exported)
     end
 end
 

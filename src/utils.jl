@@ -324,6 +324,24 @@ function mount_info(path::String)
 end
 
 
+# Copy the directories and regular files of `src` to `dst`, which must not exist. Anything
+# else is left out: the tree was written by a sandbox, so a symbolic link in it could point
+# at a file of the host, and reading a FIFO could block forever. The sandbox has to be gone,
+# as its contents could otherwise still change after having been checked. The directories
+# leading to `src` are not checked.
+function cp_regular(src::String, dst::String)
+    st = lstat(src)
+    if isdir(st)
+        mkdir(dst)
+        for entry in readdir(src)
+            cp_regular(joinpath(src, entry), joinpath(dst, entry))
+        end
+    elseif isfile(st)
+        cp(src, dst)
+    end
+    return
+end
+
 # A version of `chmod()` that hides all of its errors.
 function chmod_recursive(root::String, perms)
     files = String[]

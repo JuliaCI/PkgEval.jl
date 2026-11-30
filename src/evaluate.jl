@@ -599,7 +599,9 @@ function evaluate_package(config::Configuration, pkg::Package; use_cache::Bool=t
                 bucket = ENV["PKGEVAL_RR_BUCKET"]
                 unixtime = round(Int, datetime2unix(now()))
                 trace_unique_name = "$(pkg.name)-$(unixtime).tar.zst"
-                if isfile(trace)
+                # the package can write to the output directory too, so only upload a file
+                # that is really there, and not what a symbolic link points to on the host
+                if isfile(lstat(trace))
                     run(`$(s5cmd()) --log error cp -acl public-read $trace s3://$(bucket)/$(trace_unique_name)`)
                     rr_log *= "Uploaded rr trace to https://s3.amazonaws.com/$(bucket)/$(trace_unique_name)"
                 else
@@ -617,13 +619,17 @@ function evaluate_package(config::Configuration, pkg::Package; use_cache::Bool=t
         # hand the produced compilecache (and the resolved dependency graph the
         # seal script wrote to /output) to the caller before the workdir goes away
         if export_dir !== nothing
+            # the package can write to all of this, so leave out any symbolic link:
+            # the caller reads the export on the host, where it could point at any file
             upper_depot = joinpath(workdir, "upper", "home", "pkgeval", ".julia")
             exported_compilecache = joinpath(upper_depot, "compiled")
-            isdir(exported_compilecache) &&
-                cp(exported_compilecache, joinpath(export_dir, "compiled"); force=true)
+            if isdir(lstat(upper_depot)) && isdir(lstat(exported_compilecache))
+                rm(joinpath(export_dir, "compiled"); recursive=true, force=true)
+                cp_regular(exported_compilecache, joinpath(export_dir, "compiled"))
+            end
             for extra in ("seal_graph.toml", "seal_keys.toml")
                 file = joinpath(output_dir, extra)
-                isfile(file) && cp(file, joinpath(export_dir, extra); force=true)
+                isfile(lstat(file)) && cp(file, joinpath(export_dir, extra); force=true)
             end
         end
 
