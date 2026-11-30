@@ -99,5 +99,9 @@ function capture_pkg_output(f::Function; suppress::Bool = false)
     return nothing
 end
 
+# report a result to the host, which parses each entry as a plain value of a known type
+# (see `read_output` in src/evaluate.jl): write the value itself, not Julia code
+write_output(entry::String, value) = write(joinpath("/output", entry), string(value))
+
 using Dates
 elapsed(t) = "$(round(cpu_time() - t; digits=2))s"

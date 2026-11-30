@@ -332,6 +332,68 @@ function evaluate_script(config::Configuration, script::String, args=``;
     return (; log, status, reason)
 end
 
+# The scripts in the sandbox report their results by writing one file per entry to the
+# /output directory (see `write_output` in scripts/common.jl). The package under evaluation
+# can write there too, so these files are untrusted: each entry is parsed as a plain value
+# of a known type, never evaluated, and only read from a small regular file (a symlink would
+# be resolved on the host, and reading from a FIFO could block forever).
+
+const output_size_limit = 1024
+
+# the contents of the output entry `entry`, or `nothing` if the sandbox did not write it
+function read_output_entry(dir::String, entry::String)
+    flags = Base.Filesystem.JL_O_RDONLY | Base.Filesystem.JL_O_NOFOLLOW |
+            Base.Filesystem.JL_O_NONBLOCK | Base.Filesystem.JL_O_CLOEXEC
+    file = try
+        Base.Filesystem.open(joinpath(dir, entry), flags)
+    catch err
+        err isa Base.IOError || rethrow()
+        err.code == Base.UV_ENOENT && return nothing
+        err.code == Base.UV_ELOOP && error("it is a symbolic link")
+        rethrow()
+    end
+    try
+        isfile(stat(file)) || error("it is not a regular file")
+        data = read(file, output_size_limit + 1)
+        length(data) > output_size_limit &&
+            error("it is larger than $output_size_limit bytes")
+        return String(data)
+    finally
+        close(file)
+    end
+end
+
+"""
+    read_output(dir, config::Configuration, pkg::Package)
+
+Read the results that the evaluation of `pkg` reported through its output directory `dir`.
+Entries that are missing or invalid get a default value; invalid ones also cause a warning.
+"""
+function read_output(dir::String, config::Configuration, pkg::Package)
+    function entry(name, parse, default)
+        try
+            str = read_output_entry(dir, name)
+            str === nothing && return default
+            value = parse(strip(str))
+            value === nothing && error("could not parse $(repr(str))")
+            return value
+        catch err
+            @warn "Ignoring the $name output of $(pkg.name) on $(config.name): $(sprint(showerror, err))"
+            return default
+        end
+    end
+    nonnegative(x) = x !== nothing && isfinite(x) && x >= 0 ? x : nothing
+    # the evaluation script only changes the goal when it loads a package without tests
+    parse_goal(str) = (goal = Symbol(str)) in (config.goal, :load) ? goal : nothing
+
+    return (; installed    = entry("installed", s -> tryparse(Bool, s), false),
+              goal         = entry("goal", parse_goal, config.goal),
+              version      = entry("version", s -> tryparse(VersionNumber, s), missing),
+              duration     = entry("duration", s -> nonnegative(tryparse(Float64, s)), 0.0),
+              input_output = entry("input_output", s -> nonnegative(tryparse(Int, s)), 0),
+              peak_rss     = entry("peak_rss", s -> nonnegative(tryparse(Int, s)), 0))
+end
+
 """
     evaluate_package(config::Configuration, pkg; use_cache=true, kwargs...)
 
@@ -406,36 +468,13 @@ function evaluate_package(config::Configuration, pkg::Package; use_cache::Bool=t
         log *= "\n"
 
         # parse structured output
-        output = Dict()
-        for (entry, type, default) in [("installed", Bool, false),
-                                       ("goal", Symbol, config.goal),
-                                       ("version", Union{Nothing,VersionNumber}, missing),
-                                       ("duration", Float64, 0.0),
-                                       ("input_output", Int, 0),
-                                       ("peak_rss", Int, 0)]
-            file = joinpath(output_dir, entry)
-            output[entry] = if isfile(file)
-                str = read(file, String)
-                try
-                    eval(Meta.parse(str))::type
-                catch
-                    @warn "Could not parse $entry of $(pkg.name) on $(config.name) (got '$str', expected a $type)"
-                    default
-                end
-            else
-                default
-            end
-        end
-        if output["version"] === nothing
-            # this happens with unversioned stdlibs
-            output["version"] = missing
-        end
+        output = read_output(output_dir, config, pkg)
 
         # log the status and reason
         @assert status in [config.goal, :crash, :fail, :kill]
         ## a package without tests is loaded instead of tested, so its success is a load
         if status === config.goal
-            status = output["goal"]
+            status = output.goal
         end
         ## HACK: sometimes Julia (or the container) fails to exit, even though we finished
         ##       testing, resulting in an inactivity kill. similarly, an evaluation can
@@ -459,7 +498,7 @@ function evaluate_package(config::Configuration, pkg::Package; use_cache::Bool=t
         ## special cases where we override the status (if we didn't actively kill the process)
         if status !== :kill
             ## e.g. testing might have failed because we couldn't install the package
-            if !output["installed"]
+            if !output.installed
                 status = :skip
                 reason = :uninstallable
             end
@@ -622,10 +661,10 @@ function evaluate_package(config::Configuration, pkg::Package; use_cache::Bool=t
             end
         end
         return (; log, status, reason,
-                   version=output["version"],
-                   duration=output["duration"],
-                   input_output=output["input_output"],
-                   peak_rss=output["peak_rss"])
+                   version=output.version,
+                   duration=output.duration,
+                   input_output=output.input_output,
+                   peak_rss=output.peak_rss)
     finally
         try
             chmod_recursive(workdir, 0o777) # JuliaLang/julia#47650
