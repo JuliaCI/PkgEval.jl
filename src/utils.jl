@@ -324,7 +324,25 @@ function mount_info(path::String)
 end
 
 
-# A version of `chmod()` that hides all of its errors.
+# Copy the directories and regular files of `src` to `dst`, which must not exist. Anything
+# else is left out: the tree was written by a sandbox, so a symbolic link in it could point
+# at a file of the host, and reading a FIFO could block forever. The sandbox has to be gone,
+# as its contents could otherwise still change after having been checked. The directories
+# leading to `src` are not checked.
+function cp_regular(src::String, dst::String)
+    st = lstat(src)
+    if isdir(st)
+        mkdir(dst)
+        for entry in readdir(src)
+            cp_regular(joinpath(src, entry), joinpath(dst, entry))
+        end
+    elseif isfile(st)
+        cp(src, dst)
+    end
+    return
+end
+
+# A version of `chmod()` that hides I/O errors, and skips the symbolic links below `root`.
 function chmod_recursive(root::String, perms)
     files = String[]
     try
@@ -337,8 +355,10 @@ function chmod_recursive(root::String, perms)
     for f in files
         path = joinpath(root, f)
         try
+            # the tree may have been written by a sandbox, and `chmod` follows links
+            islink(path) && continue
             chmod(path, perms)
-            if isdir(path) && !islink(path)
+            if isdir(path)
                 chmod_recursive(path, perms)
             end
         catch e
