@@ -77,13 +77,40 @@ function get_compilecache(config::Configuration)
     end
 end
 
+# The number of running evaluations that use each shared compilecache
+const compiled_users = Dict{String,Int}()
+function acquire_compilecache(config::Configuration)
+    lock(compiled_lock) do
+        dir = get_compilecache(config)
+        compiled_users[dir] = get(compiled_users, dir, 0) + 1
+        return dir
+    end
+end
+function release_compilecache(dir::String)
+    lock(compiled_lock) do
+        (compiled_users[dir] -= 1) == 0 && delete!(compiled_users, dir)
+    end
+    return
+end
+
+# Remove the shared compilecaches that no evaluation uses. The others are the lower
+# layer of running sandboxes, so they have to stay.
+function remove_idle_compilecaches()
+    idle = lock(compiled_lock) do
+        keys = [key for (key, dir) in compiled_cache if !haskey(compiled_users, dir)]
+        return String[pop!(compiled_cache, key) for key in keys]
+    end
+    for dir in idle
+        chmod_recursive(dir, 0o777) # JuliaLang/julia#47650
+        rm(dir; recursive=true, force=true)
+    end
+    return length(idle)
+end
+
 # The shared compilecaches grow without bound (every evaluation rsyncs its
 # newly-compiled files back in), eventually filling the temporary filesystem
 # and failing evaluations during setup (ENOSPC from `mktempdir`). When the
-# available space drops below a floor, empty them. Only their contents: the
-# directories may be bind-mounted into active sandboxes and are rsynced into
-# by path when evaluations finish, so they must stay in place.
-# This is opt-in, because the caches are also the lower layer of running sandboxes.
+# available space drops below a floor, remove the idle ones. This is opt-in.
 tempdisk_floor() =
     something(tryparse(Int, get(ENV, "PKGEVAL_TEMPDISK_FLOOR_GB", "")), 0) * Int64(2)^30
 function ensure_tempdisk_space()
@@ -95,18 +122,9 @@ function ensure_tempdisk_space()
         return  # no disk statistics on this platform; fail open
     end
     available >= min_available && return
-    # storage_lock keeps a finishing evaluation's rsync from racing the purge
-    lock(storage_lock) do
-        lock(compiled_lock) do
-            for dir in values(compiled_cache)
-                chmod_recursive(dir, 0o777) # JuliaLang/julia#47650
-                for entry in readdir(dir; join=true)
-                    rm(entry; recursive=true, force=true)
-                end
-            end
-        end
-    end
-    @warn "Temporary disk space is low; emptied the shared compilecaches" available
+    removed = remove_idle_compilecaches()
+    removed > 0 &&
+        @warn "Temporary disk space is low; removed idle shared compilecaches" available removed
     return
 end
 
@@ -425,6 +443,7 @@ function evaluate_package(config::Configuration, pkg::Package; use_cache::Bool=t
 
     # we create our own workdir so that we can reuse it
     workdir = mktempdir(prefix="pkgeval_$(pkg.name)_")
+    shared_compilecache = nothing
     try
 
         # caches are mutable, so they can get corrupted during a run. that's why it's possible
@@ -438,7 +457,7 @@ function evaluate_package(config::Configuration, pkg::Package; use_cache::Bool=t
             # dependency files only, not whatever this machine's test jobs
             # scavenged (see PkgEvalFarm's docs/sealing.md)
             if use_compilecache
-                shared_compilecache = get_compilecache(config)
+                shared_compilecache = acquire_compilecache(config)
                 mounts[joinpath(depot_dir, "compiled")] = shared_compilecache
             end
 
@@ -672,6 +691,7 @@ function evaluate_package(config::Configuration, pkg::Package; use_cache::Bool=t
                    input_output=output.input_output,
                    peak_rss=output.peak_rss)
     finally
+        shared_compilecache === nothing || release_compilecache(shared_compilecache)
         try
             chmod_recursive(workdir, 0o777) # JuliaLang/julia#47650
             rm(workdir; recursive=true)
