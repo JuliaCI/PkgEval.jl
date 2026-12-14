@@ -387,6 +387,14 @@ function setup_julia_sandbox(config::Configuration, args=``;
     # configure threads
     env["JULIA_NUM_THREADS"] = string(config.threads)
 
+    # use the CA roots bundled with Julia instead of the system bundle in the rootfs, which is
+    # only as recent as the rootfs and can lack newer roots
+    # (https://github.com/JuliaCI/PkgEval.jl/issues/331)
+    cert_pem = joinpath("share", "julia", "cert.pem")
+    if !haskey(env, "JULIA_SSL_CA_ROOTS_PATH") && isfile(joinpath(install, cert_pem))
+        env["JULIA_SSL_CA_ROOTS_PATH"] = joinpath(config.julia_install_dir, cert_pem)
+    end
+
     setup_generic_sandbox(config, `$cmd $(Cmd(config.julia_args)) $args`;
                           env, mounts, kwargs...)
 end
