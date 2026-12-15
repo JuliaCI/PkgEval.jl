@@ -311,6 +311,14 @@ if @isdefined(julia_version)    # to prevent other tests from failing
         PkgEval.sandboxed_julia(config, `-e 'print(get(ENV, "FOO", nothing))'`; stdout=p.out)
         @test read(p.out, String) == "bar"
     end
+
+    # Julia uses its bundled CA roots, not the system bundle in the rootfs
+    let
+        p = Pipe()
+        close(p.in)
+        PkgEval.sandboxed_julia(config, `-e 'import NetworkOptions; print(NetworkOptions.ca_roots_path())'`; stdout=p.out)
+        @test read(p.out, String) == "$(config.julia_install_dir)/share/julia/cert.pem"
+    end
 end
 
 @testset "package installation" begin
