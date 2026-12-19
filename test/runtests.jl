@@ -240,6 +240,26 @@ end
     end
 end
 
+@testset "idle compilecaches" begin
+    idle_config = Configuration(; home="/home/idle")
+    busy_config = Configuration(; home="/home/busy")
+    idle = PkgEval.get_compilecache(idle_config)
+    busy = PkgEval.acquire_compilecache(busy_config)
+    @test PkgEval.acquire_compilecache(busy_config) == busy
+    write(joinpath(idle, "file"), "")
+
+    @test PkgEval.remove_idle_compilecaches() >= 1
+    @test !ispath(idle)
+    @test PkgEval.get_compilecache(idle_config) != idle
+
+    PkgEval.release_compilecache(busy)
+    PkgEval.remove_idle_compilecaches()
+    @test isdir(busy)
+    PkgEval.release_compilecache(busy)
+    PkgEval.remove_idle_compilecaches()
+    @test !ispath(busy)
+end
+
 @testset "chmod_recursive" begin
     mktempdir() do dir
         target = joinpath(dir, "target")
