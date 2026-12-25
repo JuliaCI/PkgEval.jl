@@ -25,7 +25,7 @@ const reasons = [
     :gc_corruption          => "GC corruption was detected",
     :segfault               => "a segmentation fault happened",
     :inference_overflow     => "inference exceeded maximum recursion depth",
-    # fail
+    # fail (kills can have test failures and errors as their reason too)
     :syntax                 => "package has syntax issues",
     :uncompilable           => "compilation of the package failed",
     :precompile             => "package fails to precompile",
@@ -123,7 +123,8 @@ end
     evaluate_script(config::Configuration, script::String, args=``)
 
 Run a Julia script `script` in non-interactive mode, returning the process status and a
-failure reason if any (both represented by a symbol), and the full log.
+failure reason if any (both represented by a symbol), and the full log. If the script
+exceeded a limit and had to be killed, `killed_at` is the size of the log at that point.
 
 `held_time`, if given, is a function returning how many seconds the caller's infrastructure
 has kept the evaluation waiting so far (e.g. cache fetches held by a proxy). Up to
@@ -179,6 +180,11 @@ function evaluate_script(config::Configuration, script::String, args=``;
 
     status = nothing
     reason = missing
+    io = IOBuffer()
+    # what is logged after we decided to kill the process can be our doing, e.g., the profile
+    # we request also ends up in output that tests check. another limit can be exceeded before
+    # the process has exited, so keep the first value
+    killed_at = nothing
     started = time()
     # a failing callback must not stop the time limit from being enforced
     held_total() = held_time === nothing ? 0.0 : something(call_held_time(held_time), 0.0)
@@ -202,6 +208,7 @@ function evaluate_script(config::Configuration, script::String, args=``;
         end
         status = :kill
         reason = :time_limit
+        killed_at = something(killed_at, io.size)
 
         # first, send SIGUSR1 to all Julia processes to trigger a profile dump
         for pid in reverse(process_tree(proc))
@@ -258,6 +265,7 @@ function evaluate_script(config::Configuration, script::String, args=``;
         if inactive && !was_held
             status = :kill
             reason = :inactivity
+            killed_at = something(killed_at, io.size)
 
             # first, send SIGUSR1 to trigger a profile dump
             kill(proc, #=SIGUSR1=# 10)
@@ -270,7 +278,6 @@ function evaluate_script(config::Configuration, script::String, args=``;
 
     # collect output
     log_monitor = @async begin
-        io = IOBuffer()
         while !eof(output)
             line = readline(output; keep=true)
             echo && print(stdout, line)
@@ -281,6 +288,7 @@ function evaluate_script(config::Configuration, script::String, args=``;
                 process_running(proc) || break
                 status = :kill
                 reason = :log_limit
+                killed_at = something(killed_at, io.size)
                 stop()
                 break
             end
@@ -329,7 +337,25 @@ function evaluate_script(config::Configuration, script::String, args=``;
         log = log[1:ind]
     end
 
-    return (; log, status, reason)
+    return (; log, status, reason, killed_at)
+end
+
+"""
+    reported_failures(log, killed_at)
+
+Whether tests had failed by the time they were killed, i.e., in the first `killed_at` bytes
+of the `log`: `:test_errors`, `:test_failures`, or `nothing`. The final messages that we
+otherwise recognize failures by are missing then, but Test prints each one as it happens.
+"""
+function reported_failures(log::String, killed_at::Int)
+    log = SubString(log, 1, thisind(log, min(killed_at, sizeof(log))))
+    if occursin("Error During Test at ", log)
+        return :test_errors
+    elseif occursin("Test Failed at ", log)
+        return :test_failures
+    else
+        return nothing
+    end
 end
 
 # The scripts in the sandbox report their results by writing one file per entry to the
@@ -461,9 +487,9 @@ function evaluate_package(config::Configuration, pkg::Package; use_cache::Bool=t
         args = `"/PkgEval.jl/scripts/evaluate.jl" $config $pkg`
 
         total_duration = @elapsed begin
-            (; log, status, reason) = evaluate_script(config, "", args;
-                                                      name, workdir, mounts, env,
-                                                      kwargs...)
+            (; log, status, reason, killed_at) = evaluate_script(config, "", args;
+                                                                 name, workdir, mounts, env,
+                                                                 kwargs...)
         end
         log *= "\n"
 
@@ -493,6 +519,16 @@ function evaluate_package(config::Configuration, pkg::Package; use_cache::Bool=t
                 status = :fail
                 reason = missing
                 log *= "PkgEval terminated, but evaluation had failed; overriding.\n"
+            end
+        end
+        ## tests may have failed before we killed them. that would be overlooked if we only
+        ## reported the limit, so use it as the reason. the status remains a kill, because the
+        ## evaluation is incomplete (and too expensive to retry)
+        if status === :kill && killed_at !== nothing
+            failures = reported_failures(log, killed_at)
+            if failures !== nothing
+                log *= "PkgEval terminated because $(reason_message(reason)), but tests had already failed; overriding.\n"
+                reason = failures
             end
         end
         ## special cases where we override the status (if we didn't actively kill the process)
