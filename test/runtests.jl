@@ -210,6 +210,37 @@ end
     end
 end
 
+@testset "failures before a kill" begin
+    passed = """
+        Test Summary: | Pass  Total  Time
+        foo           |    1      1  0.0s
+        """
+    failed = """
+        bar: Test Failed at /home/pkgeval/.julia/packages/Example/abcde/test/runtests.jl:4
+          Expression: 1 == 2
+           Evaluated: 1 == 2
+        """
+    errored = """
+        baz: Error During Test at /home/pkgeval/.julia/packages/Example/abcde/test/runtests.jl:7
+          Got exception outside of a @test
+          UndefVarError: `x` not defined in `Main`
+        """
+    reported(log, killed_at=sizeof(log)) = PkgEval.reported_failures(log, killed_at)
+    @test reported("") === nothing
+    @test reported(passed) === nothing
+    @test reported(passed * failed) === :test_failures
+    @test reported(passed * errored) === :test_errors
+    @test reported(failed * errored * failed) === :test_errors
+
+    # what was logged after the decision to kill doesn't count
+    @test reported(passed * failed, sizeof(passed)) === nothing
+    @test reported(failed * errored, sizeof(failed)) === :test_failures
+
+    # a log that exceeded its limit can have been truncated, and that at any byte
+    @test reported(failed, 2*sizeof(failed)) === :test_failures
+    @test reported("∀" * failed, 1) === nothing
+end
+
 @testset "copying sandbox output" begin
     # what a sandbox wrote is copied without its symbolic links and special files,
     # which would otherwise be resolved or read on the host
@@ -532,6 +563,49 @@ end
                            validate=false, retry=false)
         @test size(results, 1) == 1
         @test results[1, :status] == :kill && results[1, :reason] == :log_limit
+    end
+
+    @testset "failures before a kill" begin
+        # what killing a process adds to its log can be told apart
+        result = PkgEval.evaluate_script(Configuration(config; time_limit=10.),
+                                         "println(\"running\"); sleep(60)")
+        @test result.status === :kill && result.reason === :time_limit
+        @test first(result.log, result.killed_at) == "running\n"
+        @test sizeof(result.log) > result.killed_at
+
+        # a package with a test failure that then exceeds a limit
+        mktempdir() do dir
+            write(joinpath(dir, "Project.toml"), """
+                name = "FailingLogger"
+                uuid = "7f1c3a52-94de-4b0b-8a37-c5d20e6b9f14"
+                [extras]
+                Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+                [targets]
+                test = ["Test"]
+                """)
+            mkdir(joinpath(dir, "src"))
+            write(joinpath(dir, "src", "FailingLogger.jl"), "module FailingLogger end")
+            mkdir(joinpath(dir, "test"))
+            write(joinpath(dir, "test", "runtests.jl"), """
+                using Test
+                @testset "FailingLogger" begin
+                    @test 1 == 2
+                    while true
+                        println("this package logs too much")
+                    end
+                end
+                """)
+            run(`$(git()) -C $dir init --quiet`)
+            run(`$(git()) -C $dir add .`)
+            run(`$(git()) -C $dir -c user.name=PkgEval -c user.email=pkgeval@localhost
+                                  commit --quiet -m "Initial commit"`)
+
+            result = PkgEval.evaluate_package(config, Package(; name="FailingLogger", url="/package");
+                                              mounts=Dict("/package:ro" => dir))
+            @test result.status === :kill
+            @test result.reason === :test_failures
+            @test contains(result.log, "PkgEval terminated because test log exceeded the size limit")
+        end
     end
 
     if "cpuset" in PkgEval.get_cgroup_controllers()
